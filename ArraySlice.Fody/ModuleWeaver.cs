@@ -136,7 +136,10 @@ namespace Corvalius.ArraySlice.Fody
                     method.Body.OptimizeMacros();
                     method.Body.SimplifyMacros();
 
-                    ReplaceIndexersCalls(method, occurrences);
+                    if (CanUseZeroOffsetOptimization(method, occurrences))
+                        ReplaceIndexersCallsWithZeroOffsetOptimization(method, occurrences);
+                    else
+                        ReplaceIndexersCalls(method, occurrences);
 
                     method.Body.OptimizeMacros();
                 }
@@ -190,7 +193,98 @@ namespace Corvalius.ArraySlice.Fody
             return occurrences;
         }
 
+        private bool CanUseZeroOffsetOptimization(MethodDefinition method, IList<SliceParameters> slices)
+        {
+            if (method.Body.ExceptionHandlers.Count > 0)
+                return false;
+
+            var argumentSlices = slices.Where(x => !x.IsVariable).ToList();
+            if (argumentSlices.Count == 0)
+                return false;
+
+            if (argumentSlices.Any(x => x.Instruction != null))
+                return false;
+
+            return slices.GroupBy(x => x.Definition).All(x => x.Count() == 1);
+        }
+
+        private void ReplaceIndexersCallsWithZeroOffsetOptimization(MethodDefinition method, IList<SliceParameters> slices)
+        {
+            var instructions = method.Body.Instructions;
+            var original = instructions.ToList();
+
+            var zeroPath = CloneInstructions(original);
+            var generalPath = CloneInstructions(original);
+
+            instructions.Clear();
+            foreach (var instruction in zeroPath)
+                instructions.Add(instruction);
+            ReplaceIndexersCalls(method, slices, slice => slice.IsVariable);
+            zeroPath = instructions.ToList();
+
+            instructions.Clear();
+            foreach (var instruction in generalPath)
+                instructions.Add(instruction);
+            ReplaceIndexersCalls(method, slices, slice => true);
+            generalPath = instructions.ToList();
+
+            var generalLabel = Instruction.Create(OpCodes.Nop);
+
+            instructions.Clear();
+            foreach (var slice in slices.Where(x => !x.IsVariable))
+            {
+                var argument = (ParameterDefinition)slice.Definition;
+                var arraySliceType = ModuleDefinition.Import(typeof(ArraySlice<>)).MakeGenericInstanceType(slice.GenericArgument);
+                var offsetGetMethod = ModuleDefinition.Import(arraySliceType.Resolve().FindField("Offset")).MakeHostInstanceGeneric(slice.GenericArgument);
+
+                instructions.Add(Instruction.Create(OpCodes.Ldarg, argument));
+                instructions.Add(Instruction.Create(OpCodes.Ldfld, offsetGetMethod));
+                instructions.Add(Instruction.Create(OpCodes.Brtrue, generalLabel));
+            }
+
+            foreach (var instruction in zeroPath)
+                instructions.Add(instruction);
+
+            instructions.Add(generalLabel);
+
+            foreach (var instruction in generalPath)
+                instructions.Add(instruction);
+        }
+
+        private static List<Instruction> CloneInstructions(IList<Instruction> source)
+        {
+            var map = new Dictionary<Instruction, Instruction>();
+            var clone = new List<Instruction>(source.Count);
+
+            foreach (var instruction in source)
+            {
+                var copy = Instruction.Create(OpCodes.Nop);
+                copy.OpCode = instruction.OpCode;
+                clone.Add(copy);
+                map.Add(instruction, copy);
+            }
+
+            for (int i = 0; i < source.Count; i++)
+            {
+                var operand = source[i].Operand;
+
+                if (operand is Instruction)
+                    clone[i].Operand = map[(Instruction)operand];
+                else if (operand is Instruction[])
+                    clone[i].Operand = ((Instruction[])operand).Select(x => map[x]).ToArray();
+                else
+                    clone[i].Operand = operand;
+            }
+
+            return clone;
+        }
+
         public void ReplaceIndexersCalls(MethodDefinition method, IList<SliceParameters> slices)
+        {
+            ReplaceIndexersCalls(method, slices, slice => true);
+        }
+
+        private void ReplaceIndexersCalls(MethodDefinition method, IList<SliceParameters> slices, Func<SliceParameters, bool> addOffset)
         {
             var processor = method.Body.GetILProcessor();
             var instructions = processor.Body.Instructions;
@@ -244,10 +338,13 @@ namespace Corvalius.ArraySlice.Fody
 
                     processor.Replace(instruction, Instruction.Create(OpCodes.Ldelem_Any, slice.GenericArgument));
 
-                    processor.InsertAfter(parameter, new[] { 
-                                Instruction.Create( OpCodes.Ldloc, slice.OffsetVariable ),
-                                Instruction.Create( OpCodes.Add )                                
-                        });
+                    if (addOffset(slice))
+                    {
+                        processor.InsertAfter(parameter, new[] {
+                                    Instruction.Create( OpCodes.Ldloc, slice.OffsetVariable ),
+                                    Instruction.Create( OpCodes.Add )
+                            });
+                    }
                 }
                 else if (methodDefinition.IsSetter)
                 {
@@ -272,11 +369,13 @@ namespace Corvalius.ArraySlice.Fody
 
                     processor.Replace(instruction, Instruction.Create(OpCodes.Stelem_Any, slice.GenericArgument));
 
-                    processor.InsertAfter(parameter, new[] { 
-                                Instruction.Create( OpCodes.Ldloc, slice.OffsetVariable ),
-                                Instruction.Create( OpCodes.Add )                                
-                        });
-
+                    if (addOffset(slice))
+                    {
+                        processor.InsertAfter(parameter, new[] {
+                                    Instruction.Create( OpCodes.Ldloc, slice.OffsetVariable ),
+                                    Instruction.Create( OpCodes.Add )
+                            });
+                    }
                 }
                 else continue;
             }
